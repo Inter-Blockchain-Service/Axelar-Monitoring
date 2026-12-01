@@ -5,54 +5,87 @@ Real-time monitoring application for Axelar validators built with Next.js and So
 ## Features
 
 - Real-time WebSocket connection to a Tendermint node
-- Monitoring of signed, missed, and proposed blocks 
+- Monitoring of signed, missed, and proposed blocks
 - Detailed statistics on signing performance for vald and ampd
-- Alerting on discord and/or telegram
+- Alerting on Discord and/or Telegram
+- Postgres persistence (survives backend restarts)
+- Docker Compose deployment (frontend + backend + Postgres)
 
 ## Prerequisites
 
-- Node.js 18+
-- A Axelar node with RPC API enabled
+- Docker + Docker Compose (recommended for production)
+- Or Node.js 18+ for local development
+- An Axelar node with RPC API enabled
 
-## Installation
-
-1. Clone the repository
-2. Install dependencies:
-
-```bash
-npm install
-```
-
-3. Configure your validator in the `.env` file:
+## Configuration
 
 ```bash
 cp env.example .env
 nano .env
 ```
 
-## Development
+Important variables:
 
-To start the application in development mode:
+- Validator / RPC / alert settings (see `env.example`)
+- `NEXT_PUBLIC_SERVER_URL` — URL the **browser** uses to reach the backend (e.g. `http://YOUR_SERVER_IP:3001`)
+- `DATABASE_URL` — Postgres connection string (Compose overrides this for the backend service)
+- `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` — database credentials for Compose
+
+## Production (Docker Compose)
 
 ```bash
+cp env.example .env
+# Edit .env — set validator addresses, RPC, NEXT_PUBLIC_SERVER_URL, Discord/Telegram, etc.
+
+docker compose up -d --build
+```
+
+Services:
+
+| Service   | Port (default) | Role                          |
+|-----------|----------------|-------------------------------|
+| frontend  | 3002           | Next.js dashboard             |
+| backend   | 3001           | Socket.io + alerts + API      |
+| postgres  | internal       | Snapshots (volume `pgdata`)   |
+
+Dashboard: `http://YOUR_SERVER_IP:3002`
+
+Useful commands:
+
+```bash
+docker compose logs -f backend
+docker compose restart backend
+docker compose down          # keeps Postgres data
+docker compose down -v       # deletes Postgres volume
+```
+
+## Development (without Docker)
+
+```bash
+npm install
+cp env.example .env
+# Optional: point DATABASE_URL at a local Postgres, or leave empty to disable persistence
 npm run dev
 ```
 
-## Production
+- Frontend: http://localhost:3002
+- Backend: http://localhost:3001
 
-To build the application for production:
+## Persistence
 
-```bash
-npm run build
-npm start
-```
+The backend stores JSONB snapshots in Postgres (`app_snapshots`):
 
-You can now check the metrics on http://server_ip:3002 (replace server_ip with your actual server IP address)
+- block `signStatus` history
+- EVM / AMPD votes and signings
+- latched alert state
+
+Saves are debounced (~1s) on updates, flushed every 30s, and on shutdown (`SIGTERM`/`SIGINT`).
 
 ## Security
 
 This application is designed for internal/private use. If you expose it on the Internet, please implement additional security measures (authentication, HTTPS, etc.).
 
 ## Todo
-- `Add data persistence`
-- `Add external RPC monitoring`
+
+- External RPC monitoring
+- Alert grace period after restart

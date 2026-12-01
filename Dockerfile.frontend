@@ -1,0 +1,30 @@
+FROM node:20-alpine AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+
+FROM node:20-alpine AS build
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json package-lock.json ./
+COPY next.config.ts tsconfig.json postcss.config.mjs tailwind.config.js ./
+COPY public ./public
+COPY src ./src
+COPY next-env.d.ts ./
+# Browser-reachable backend URL (baked into the Next.js client bundle)
+ARG NEXT_PUBLIC_SERVER_URL=http://localhost:3001
+ENV NEXT_PUBLIC_SERVER_URL=$NEXT_PUBLIC_SERVER_URL
+# Frontend image only — skip server tsc (handled by Dockerfile.backend)
+RUN npx next build
+
+FROM node:20-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=3002
+COPY --from=build /app/package.json ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/.next ./.next
+COPY --from=build /app/public ./public
+COPY --from=build /app/next.config.ts ./
+EXPOSE 3002
+CMD ["npx", "next", "start", "-p", "3002"]

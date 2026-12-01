@@ -660,4 +660,31 @@ export class EvmVoteManager extends EventEmitter {
   public getLastGlobalPollId(): number {
     return this.lastGlobalPollId;
   }
+
+  /**
+   * Replace in-memory vote history from a persisted snapshot.
+   */
+  public loadVotes(data: EvmVoteData, lastGlobalPollId?: number): void {
+    for (const chain of this.supportedChains) {
+      const key = chain.toLowerCase();
+      const restored = data[key]?.pollIds;
+      if (restored && restored.length > 0) {
+        this.chainData[key] = {
+          pollIds: restored.slice(0, MAX_POLL_HISTORY),
+        };
+      }
+    }
+    // Also restore any extra chains present in snapshot
+    for (const [chain, chainVotes] of Object.entries(data)) {
+      if (!this.chainData[chain] && chainVotes?.pollIds?.length) {
+        this.chainData[chain] = {
+          pollIds: chainVotes.pollIds.slice(0, MAX_POLL_HISTORY),
+        };
+      }
+    }
+    if (typeof lastGlobalPollId === 'number' && lastGlobalPollId > 0) {
+      this.lastGlobalPollId = lastGlobalPollId;
+    }
+    console.log('EVM vote manager hydrated from persistence');
+  }
 } 

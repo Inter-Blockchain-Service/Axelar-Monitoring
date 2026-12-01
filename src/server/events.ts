@@ -3,6 +3,7 @@ import { ValidatorMetrics, recalculateStats } from './metrics';
 import { Broadcasters } from './websockets-client';
 import { PollStatus as EvmPollStatus } from './evm-vote-manager';
 import { updateConnectionStatus, updateAndBroadcastMetrics, updateStatusArray } from './utils';
+import { scheduleSave } from './persistence';
 
 // Interface for EVM event updates
 interface EvmVoteUpdate {
@@ -54,6 +55,7 @@ export const setupEventHandlers = (
         broadcasters,
         `Block ${update.height}: ${StatusType[update.status]}`
       );
+      scheduleSave();
     }
   });
   
@@ -69,6 +71,7 @@ export const setupEventHandlers = (
         broadcasters.broadcastMetricsUpdate(metrics);
         broadcasters.broadcastEvmVotesUpdate(metrics.evmVotes);
       }
+      scheduleSave();
     }
   });
   
@@ -85,6 +88,7 @@ export const setupEventHandlers = (
           tendermintClient.getAmpdChainVotes(update.chain)
         );
       }
+      scheduleSave();
     }
   });
   
@@ -101,6 +105,7 @@ export const setupEventHandlers = (
           tendermintClient.getAmpdChainSignings(update.chain)
         );
       }
+      scheduleSave();
     }
   });
   

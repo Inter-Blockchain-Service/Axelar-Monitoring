@@ -84,6 +84,21 @@ interface NotificationConfig {
   };
 }
 
+export interface PersistedAlertState {
+  isMissingBlocks: boolean;
+  lastAlertedConsecutiveMissed: number;
+  isLowSignRate: boolean;
+  lastAlertedSignRate: number;
+  evmVoteRateByChain: Record<string, { isLow: boolean; lastRate: number }>;
+  ampdVoteRateByChain: Record<string, { isLow: boolean; lastRate: number }>;
+  ampdSigningRateByChain: Record<string, { isLow: boolean; lastRate: number }>;
+  evmConsecutiveMissedByChain: Record<string, number>;
+  ampdVotesConsecutiveMissedByChain: Record<string, number>;
+  ampdSigningsConsecutiveMissedByChain: Record<string, number>;
+  isNoNewBlockAlerted: boolean;
+  lastBlockHeight: number;
+}
+
 export class AlertManager extends EventEmitter {
   private metrics: ValidatorMetrics;
   private previousMetrics: Partial<ValidatorMetrics> = {};
@@ -180,6 +195,42 @@ export class AlertManager extends EventEmitter {
 
   public setReconnectHandler(handler: () => Promise<void>): void {
     this.reconnectToNode = handler;
+  }
+
+  /** Snapshot latched alert flags for persistence. */
+  public exportState(): PersistedAlertState {
+    return {
+      isMissingBlocks: this.isMissingBlocks,
+      lastAlertedConsecutiveMissed: this.lastAlertedConsecutiveMissed,
+      isLowSignRate: this.isLowSignRate,
+      lastAlertedSignRate: this.lastAlertedSignRate,
+      evmVoteRateByChain: { ...this.evmVoteRateByChain },
+      ampdVoteRateByChain: { ...this.ampdVoteRateByChain },
+      ampdSigningRateByChain: { ...this.ampdSigningRateByChain },
+      evmConsecutiveMissedByChain: { ...this.evmConsecutiveMissedByChain },
+      ampdVotesConsecutiveMissedByChain: { ...this.ampdVotesConsecutiveMissedByChain },
+      ampdSigningsConsecutiveMissedByChain: { ...this.ampdSigningsConsecutiveMissedByChain },
+      isNoNewBlockAlerted: this.isNoNewBlockAlerted,
+      lastBlockHeight: this.lastBlockHeight,
+    };
+  }
+
+  /** Restore latched alert flags after process restart. */
+  public restoreState(state: PersistedAlertState): void {
+    this.isMissingBlocks = state.isMissingBlocks;
+    this.lastAlertedConsecutiveMissed = state.lastAlertedConsecutiveMissed;
+    this.isLowSignRate = state.isLowSignRate;
+    this.lastAlertedSignRate = state.lastAlertedSignRate;
+    this.evmVoteRateByChain = { ...state.evmVoteRateByChain };
+    this.ampdVoteRateByChain = { ...state.ampdVoteRateByChain };
+    this.ampdSigningRateByChain = { ...state.ampdSigningRateByChain };
+    this.evmConsecutiveMissedByChain = { ...state.evmConsecutiveMissedByChain };
+    this.ampdVotesConsecutiveMissedByChain = { ...state.ampdVotesConsecutiveMissedByChain };
+    this.ampdSigningsConsecutiveMissedByChain = { ...state.ampdSigningsConsecutiveMissedByChain };
+    this.isNoNewBlockAlerted = state.isNoNewBlockAlerted;
+    this.lastBlockHeight = state.lastBlockHeight;
+    this.lastStatusSnapshot = '';
+    console.log('Alert Manager state restored from persistence');
   }
   
   /**

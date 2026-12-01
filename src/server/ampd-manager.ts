@@ -536,6 +536,47 @@ export class AmpdManager extends EventEmitter {
     /**
      * Get all vote data
      */
+    /**
+     * Replace in-memory AMPD history from persisted snapshots.
+     */
+    public loadVotes(data: AmpdVoteData): void {
+        for (const chain of this.supportedChains) {
+            const restored = data[chain]?.pollIds;
+            if (restored && restored.length > 0) {
+                this.voteData[chain] = {
+                    pollIds: restored.slice(0, this.maxPollHistory),
+                };
+            }
+        }
+        for (const [chain, votes] of Object.entries(data)) {
+            if (!this.voteData[chain] && votes?.pollIds?.length) {
+                this.voteData[chain] = {
+                    pollIds: votes.pollIds.slice(0, this.maxPollHistory),
+                };
+            }
+        }
+        console.log('AMPD votes hydrated from persistence');
+    }
+
+    public loadSignings(data: AmpdSigningData): void {
+        for (const chain of this.supportedChains) {
+            const restored = data[chain]?.signingIds;
+            if (restored && restored.length > 0) {
+                this.signingData[chain] = {
+                    signingIds: restored.slice(0, this.maxPollHistory),
+                };
+            }
+        }
+        for (const [chain, signings] of Object.entries(data)) {
+            if (!this.signingData[chain] && signings?.signingIds?.length) {
+                this.signingData[chain] = {
+                    signingIds: signings.signingIds.slice(0, this.maxPollHistory),
+                };
+            }
+        }
+        console.log('AMPD signings hydrated from persistence');
+    }
+
     public getAllVotesData(): AmpdVoteData {
         return this.voteData;
     }

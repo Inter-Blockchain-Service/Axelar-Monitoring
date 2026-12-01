@@ -352,6 +352,18 @@ export class TendermintClient extends EventEmitter {
     return this.evmVoteManager.getAllVotes();
   }
 
+  public loadEvmVotes(data: EvmVoteData, lastGlobalPollId?: number): void {
+    this.evmVoteManager?.loadVotes(data, lastGlobalPollId);
+  }
+
+  public loadAmpdVotes(data: AmpdVoteData): void {
+    this.ampdManager?.loadVotes(data);
+  }
+
+  public loadAmpdSignings(data: AmpdSigningData): void {
+    this.ampdManager?.loadSignings(data);
+  }
+
   /**
    * Checks if the EVM vote manager is enabled
    */

@@ -1,0 +1,17 @@
+node_modules
+.next
+dist
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.md
+IMPROVEMENT_PLAN.md
+fixtures
+agent-transcripts
+.cursor
+coverage
+npm-debug.log*
+Dockerfile*
+docker-compose*.yml
