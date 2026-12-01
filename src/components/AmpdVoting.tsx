@@ -1,15 +1,25 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { PollStatus } from '../server/ampd-manager';
 import { Socket } from 'socket.io-client';
+import {
+  AmpdVoteStatus,
+  isAmpdVoteFailure,
+  isAmpdVotePending,
+  isAmpdVoteSuccess,
+} from '../shared/status-types';
+import ChainAlertDot from './ChainAlertDot';
+import ChainAlertDetails from './ChainAlertDetails';
+import { ChainAlertStatus } from '../shared/alert-types';
 
 interface AmpdVotingProps {
   socket: Socket | null;
   chain?: string;
   className?: string;
   chainId?: string;
+  chainAlerts?: Record<string, ChainAlertStatus>;
 }
 
-const AmpdVoting: React.FC<AmpdVotingProps> = ({ socket, chain, className = '', chainId = '' }) => {
+const AmpdVoting: React.FC<AmpdVotingProps> = ({ socket, chain, className = '', chainId = '', chainAlerts = {} }) => {
   const [voteData, setVoteData] = useState<Record<string, PollStatus[]>>({});
   const [supportedChains, setSupportedChains] = useState<string[]>([]);
   const [displayLimit, setDisplayLimit] = useState(35);
@@ -36,7 +46,8 @@ const AmpdVoting: React.FC<AmpdVotingProps> = ({ socket, chain, className = '', 
       // Listener for supported chains
       socket.on('ampd-chains', (data) => {
         console.log("AMPD Chains received:", data);
-        setSupportedChains(data.chains || []);
+        const chains = [...(data.chains || [])].sort((a, b) => a.localeCompare(b));
+        setSupportedChains(chains);
         setIsLoading(false);
       });
       
@@ -70,7 +81,7 @@ const AmpdVoting: React.FC<AmpdVotingProps> = ({ socket, chain, className = '', 
         // Each vote box is 16px wide + 4px gap = 20px
         const votesPerRow = Math.floor(availableWidth / 20);
         // Set a minimum of 20 and maximum of 100
-        const newLimit = Math.max(20, Math.min(votesPerRow, 100));
+        const newLimit = Math.max(20, Math.min(votesPerRow, 150));
         setDisplayLimit(newLimit);
       }
     };
@@ -91,19 +102,18 @@ const AmpdVoting: React.FC<AmpdVotingProps> = ({ socket, chain, className = '', 
 
   // Function to get status color
   const getStatusColor = (status: string) => {
-    if (status === 'succeeded_on_chain' || status.includes('succeeded')) return 'bg-[#10b981]'; // green - valid vote
-    if (status === 'not_found' || status.includes('failed')) return 'bg-[#ef4444]'; // red - invalid vote
-    if (status === 'unsubmit') return 'bg-[#f59e0b]'; // orange - unsubmitted
-    if (status === 'unknown') return 'bg-[#2a2a2a]'; // dark gray - no data
-    return 'bg-[#2a2a2a]'; // default dark gray
+    if (isAmpdVoteSuccess(status)) return 'bg-[#10b981]';
+    if (isAmpdVoteFailure(status)) return 'bg-[#ef4444]';
+    if (isAmpdVotePending(status)) return 'bg-[#f59e0b]';
+    if (status === AmpdVoteStatus.Unknown) return 'bg-[#2a2a2a]';
+    return 'bg-[#2a2a2a]';
   };
 
-  // Function to get tooltip text
   const getStatusTooltip = (status: string) => {
-    if (status === 'succeeded_on_chain' || status.includes('succeeded')) return 'Valid vote';
-    if (status === 'not_found' || status.includes('failed')) return 'Invalid vote';
-    if (status === 'unsubmit') return 'Unsubmitted';
-    if (status === 'unknown') return 'No data';
+    if (isAmpdVoteSuccess(status)) return 'Valid vote';
+    if (isAmpdVoteFailure(status)) return 'Invalid vote';
+    if (isAmpdVotePending(status)) return 'Unsubmitted';
+    if (status === AmpdVoteStatus.Unknown) return 'No data';
     return 'Unknown';
   };
 
@@ -114,7 +124,7 @@ const AmpdVoting: React.FC<AmpdVotingProps> = ({ socket, chain, className = '', 
   };
 
   const hasVoteTx = (vote: PollStatus): boolean => {
-    return !!vote.txHash && vote.result !== 'unsubmit' && vote.result !== 'unknown';
+    return !!vote.txHash && !isAmpdVotePending(vote.result) && vote.result !== AmpdVoteStatus.Unknown;
   };
 
   const getVoteLink = (vote: PollStatus): string => {
@@ -242,6 +252,11 @@ const AmpdVoting: React.FC<AmpdVotingProps> = ({ socket, chain, className = '', 
                     </p>
                   )}
                 </div>
+                <ChainAlertDot
+                  chain={chainName}
+                  status={chainAlerts[chainName]}
+                  onClick={() => handleChainClick(chainName)}
+                />
               </div>
             </div>
           );
@@ -262,12 +277,16 @@ const AmpdVoting: React.FC<AmpdVotingProps> = ({ socket, chain, className = '', 
                 ✕
               </button>
             </div>
-            <div className="grid grid-cols-20 gap-1">
+            <ChainAlertDetails
+              kind="ampd-votes"
+              status={chainAlerts[selectedChain]}
+            />
+            <div className="grid grid-cols-25 gap-1">
               {voteData[selectedChain]?.map((vote, index) => (
                 vote.result === 'unknown' ? (
                   <div
                     key={`${vote.pollId}-${index}`}
-                    className={`w-6 h-6 ${getStatusColor(vote.result)} rounded-sm block`}
+                    className={`w-4.5 h-4.5 ${getStatusColor(vote.result)} rounded-sm block`}
                     title={getVoteTooltip(vote)}
                   />
                 ) : (
@@ -276,7 +295,7 @@ const AmpdVoting: React.FC<AmpdVotingProps> = ({ socket, chain, className = '', 
                     target="_blank"
                     rel="noopener noreferrer"
                     key={`${vote.pollId}-${index}`}
-                    className={`w-6 h-6 ${getStatusColor(vote.result)} hover:opacity-80 transition-opacity rounded-sm block`}
+                    className={`w-4.5 h-4.5 ${getStatusColor(vote.result)} hover:opacity-80 transition-opacity rounded-sm block`}
                     title={getVoteTooltip(vote)}
                   />
                 )

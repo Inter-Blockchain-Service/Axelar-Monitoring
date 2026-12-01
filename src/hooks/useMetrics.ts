@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { io, Socket } from 'socket.io-client';
+import { AlertStatus } from '../shared/alert-types';
 
 // Block status
 export enum StatusType {
@@ -64,6 +65,8 @@ export interface ValidatorMetrics {
   totalSigned: number;
   totalProposed: number;
   consecutiveMissed: number;
+  currentConsecutiveMissed: number;
+  maxConsecutiveMissed: number;
   prevoteMissed: number;
   precommitMissed: number;
   connected: boolean;
@@ -103,6 +106,8 @@ export function useMetrics() {
     totalSigned: 0,
     totalProposed: 0,
     consecutiveMissed: 0,
+    currentConsecutiveMissed: 0,
+    maxConsecutiveMissed: 0,
     prevoteMissed: 0,
     precommitMissed: 0,
     connected: false,
@@ -128,6 +133,7 @@ export function useMetrics() {
     ampdAddress: ''
   });
   const [isConnected, setIsConnected] = useState(false);
+  const [alertStatus, setAlertStatus] = useState<AlertStatus | null>(null);
 
   useEffect(() => {
     // Create socket connection
@@ -166,13 +172,18 @@ export function useMetrics() {
       setConnectionInfo(data);
     });
 
+    socketInstance.on('alerts-status', (data: AlertStatus) => {
+      setAlertStatus(data);
+    });
+
     setSocket(socketInstance);
 
     // Cleanup on disconnect
     return () => {
+      socketInstance.off('alerts-status');
       socketInstance.disconnect();
     };
   }, []);
 
-  return { metrics, connectionInfo, isConnected, socket };
+  return { metrics, connectionInfo, isConnected, socket, alertStatus };
 } 

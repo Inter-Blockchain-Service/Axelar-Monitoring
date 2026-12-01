@@ -1,8 +1,6 @@
 import axios from 'axios';
 import { ValidatorMetrics } from './metrics';
 import { EventEmitter } from 'events';
-import { StatusType } from '../hooks/useMetrics';
-
 // Alert types
 export enum AlertType {
   NODE_SYNC_ISSUE = 'node_sync_issue',
@@ -32,7 +30,7 @@ interface Alert {
 }
 
 // Interface for alert thresholds
-interface AlertThresholds {
+export interface AlertThresholds {
   consecutiveBlocksMissed: number;
   signRateThreshold: number;
   consecutiveEvmVotesMissed: number;
@@ -41,6 +39,36 @@ interface AlertThresholds {
   evmVoteRateThreshold: number;
   ampdVoteRateThreshold: number;
   ampdSigningRateThreshold: number;
+}
+
+export interface ChainAlertStatus {
+  rate: number;
+  threshold: number;
+  alarmActive: boolean;
+  belowThreshold: boolean;
+  consecutiveMissed: number;
+}
+
+export interface AlertStatus {
+  timestamp: string;
+  hasActiveAlarms: boolean;
+  activeLabels: string[];
+  node: {
+    connected: boolean;
+    noNewBlock: boolean;
+    consecutiveBlocksMissed: boolean;
+    currentConsecutiveMissed: number;
+  };
+  signRate: {
+    rate: number;
+    threshold: number;
+    alarmActive: boolean;
+    belowThreshold: boolean;
+  };
+  evmVotes: Record<string, ChainAlertStatus>;
+  ampdVotes: Record<string, ChainAlertStatus>;
+  ampdSignings: Record<string, ChainAlertStatus>;
+  thresholds: AlertThresholds;
 }
 
 // Interface for notification configuration
@@ -54,6 +82,21 @@ interface NotificationConfig {
     botToken: string;
     chatId: string;
   };
+}
+
+export interface PersistedAlertState {
+  isMissingBlocks: boolean;
+  lastAlertedConsecutiveMissed: number;
+  isLowSignRate: boolean;
+  lastAlertedSignRate: number;
+  evmVoteRateByChain: Record<string, { isLow: boolean; lastRate: number }>;
+  ampdVoteRateByChain: Record<string, { isLow: boolean; lastRate: number }>;
+  ampdSigningRateByChain: Record<string, { isLow: boolean; lastRate: number }>;
+  evmConsecutiveMissedByChain: Record<string, number>;
+  ampdVotesConsecutiveMissedByChain: Record<string, number>;
+  ampdSigningsConsecutiveMissedByChain: Record<string, number>;
+  isNoNewBlockAlerted: boolean;
+  lastBlockHeight: number;
 }
 
 export class AlertManager extends EventEmitter {
@@ -88,6 +131,15 @@ export class AlertManager extends EventEmitter {
   private isNoNewBlockAlerted: boolean = false;
   private lastBlockHeight: number = 0;
   private readonly ALERT_DELAY: number = 2 * 60 * 1000; // 2 minutes before alert
+  private lastStatusSnapshot: string = '';
+  /**
+   * Rolling window for EVM/AMPD rate alerts; missing slots count as success (padding).
+   * Overridable via ALERT_RATE_WINDOW (legacy: ALERT_EVM_VOTE_RATE_WINDOW).
+   */
+  private readonly rateWindow: number = parseInt(
+    process.env.ALERT_RATE_WINDOW || process.env.ALERT_EVM_VOTE_RATE_WINDOW || '50',
+    10
+  );
   
   constructor(metrics: ValidatorMetrics, reconnectToNode?: () => Promise<void>) {
     super();
@@ -138,6 +190,47 @@ export class AlertManager extends EventEmitter {
     }
     
     console.log('Alert Manager initialized with thresholds:', this.thresholds);
+    console.log(`Rate alert window: ${this.rateWindow} (EVM + AMPD votes/signings, padding enabled)`);
+  }
+
+  public setReconnectHandler(handler: () => Promise<void>): void {
+    this.reconnectToNode = handler;
+  }
+
+  /** Snapshot latched alert flags for persistence. */
+  public exportState(): PersistedAlertState {
+    return {
+      isMissingBlocks: this.isMissingBlocks,
+      lastAlertedConsecutiveMissed: this.lastAlertedConsecutiveMissed,
+      isLowSignRate: this.isLowSignRate,
+      lastAlertedSignRate: this.lastAlertedSignRate,
+      evmVoteRateByChain: { ...this.evmVoteRateByChain },
+      ampdVoteRateByChain: { ...this.ampdVoteRateByChain },
+      ampdSigningRateByChain: { ...this.ampdSigningRateByChain },
+      evmConsecutiveMissedByChain: { ...this.evmConsecutiveMissedByChain },
+      ampdVotesConsecutiveMissedByChain: { ...this.ampdVotesConsecutiveMissedByChain },
+      ampdSigningsConsecutiveMissedByChain: { ...this.ampdSigningsConsecutiveMissedByChain },
+      isNoNewBlockAlerted: this.isNoNewBlockAlerted,
+      lastBlockHeight: this.lastBlockHeight,
+    };
+  }
+
+  /** Restore latched alert flags after process restart. */
+  public restoreState(state: PersistedAlertState): void {
+    this.isMissingBlocks = state.isMissingBlocks;
+    this.lastAlertedConsecutiveMissed = state.lastAlertedConsecutiveMissed;
+    this.isLowSignRate = state.isLowSignRate;
+    this.lastAlertedSignRate = state.lastAlertedSignRate;
+    this.evmVoteRateByChain = { ...state.evmVoteRateByChain };
+    this.ampdVoteRateByChain = { ...state.ampdVoteRateByChain };
+    this.ampdSigningRateByChain = { ...state.ampdSigningRateByChain };
+    this.evmConsecutiveMissedByChain = { ...state.evmConsecutiveMissedByChain };
+    this.ampdVotesConsecutiveMissedByChain = { ...state.ampdVotesConsecutiveMissedByChain };
+    this.ampdSigningsConsecutiveMissedByChain = { ...state.ampdSigningsConsecutiveMissedByChain };
+    this.isNoNewBlockAlerted = state.isNoNewBlockAlerted;
+    this.lastBlockHeight = state.lastBlockHeight;
+    this.lastStatusSnapshot = '';
+    console.log('Alert Manager state restored from persistence');
   }
   
   /**
@@ -195,21 +288,9 @@ export class AlertManager extends EventEmitter {
       }
     }
     
-    // Check consecutive missed blocks using signStatus
+    // Check consecutive missed blocks (current streak from most recent block)
+    const consecutiveMissed = this.metrics.currentConsecutiveMissed ?? 0;
     if (this.metrics.signStatus && this.metrics.signStatus.length > 0) {
-      let consecutiveMissed = 0;
-      
-      // We only look at the first blocks until we find a signed block
-      for (const status of this.metrics.signStatus) {
-        if (status === StatusType.Missed) {
-          consecutiveMissed++;
-        } else {
-          // As soon as we find a signed block, we stop counting
-          break;
-        }
-      }
-      
-      // Check if we exceed the threshold
       if (consecutiveMissed >= this.thresholds.consecutiveBlocksMissed) {
         if (!this.isMissingBlocks) {
           // First threshold exceedance
@@ -286,6 +367,92 @@ export class AlertManager extends EventEmitter {
     
     // Check rate-based alerts
     this.checkRateAlerts();
+    this.emitStatusIfChanged();
+  }
+
+  /**
+   * Snapshot of all alarm state and current rates (REST API / Socket.io).
+   */
+  public getAlertStatus(): AlertStatus {
+    const signRate = this.calculateSignRate();
+    const signThreshold = this.thresholds.signRateThreshold;
+
+    const evmVotes: Record<string, ChainAlertStatus> = {};
+    if (this.metrics.evmVotesEnabled && this.metrics.evmVotes) {
+      for (const chain of Object.keys(this.metrics.evmVotes)) {
+        const rate = this.calculateEvmVoteRate(chain);
+        const threshold = this.thresholds.evmVoteRateThreshold;
+        const state = this.evmVoteRateByChain[chain];
+        evmVotes[chain] = {
+          rate,
+          threshold,
+          alarmActive: state?.isLow ?? false,
+          belowThreshold: rate < threshold,
+          consecutiveMissed: this.evmConsecutiveMissedByChain[chain] ?? 0,
+        };
+      }
+    }
+
+    const ampdVotes: Record<string, ChainAlertStatus> = {};
+    const ampdSignings: Record<string, ChainAlertStatus> = {};
+    if (this.metrics.ampdEnabled && this.metrics.ampdSupportedChains) {
+      for (const chain of this.metrics.ampdSupportedChains) {
+        const voteRate = this.calculateAmpdVoteRate(chain);
+        const voteThreshold = this.thresholds.ampdVoteRateThreshold;
+        const voteState = this.ampdVoteRateByChain[chain];
+        ampdVotes[chain] = {
+          rate: voteRate,
+          threshold: voteThreshold,
+          alarmActive: voteState?.isLow ?? false,
+          belowThreshold: voteRate < voteThreshold,
+          consecutiveMissed: this.ampdVotesConsecutiveMissedByChain[chain] ?? 0,
+        };
+
+        const signingRate = this.calculateAmpdSigningRate(chain);
+        const signingThreshold = this.thresholds.ampdSigningRateThreshold;
+        const signingState = this.ampdSigningRateByChain[chain];
+        ampdSignings[chain] = {
+          rate: signingRate,
+          threshold: signingThreshold,
+          alarmActive: signingState?.isLow ?? false,
+          belowThreshold: signingRate < signingThreshold,
+          consecutiveMissed: this.ampdSigningsConsecutiveMissedByChain[chain] ?? 0,
+        };
+      }
+    }
+
+    const activeLabels = this.getActiveAlarmLabels();
+
+    return {
+      timestamp: new Date().toISOString(),
+      hasActiveAlarms: activeLabels.length > 0,
+      activeLabels,
+      node: {
+        connected: this.metrics.connected ?? false,
+        noNewBlock: this.isNoNewBlockAlerted,
+        consecutiveBlocksMissed: this.isMissingBlocks,
+        currentConsecutiveMissed: this.metrics.currentConsecutiveMissed ?? 0,
+      },
+      signRate: {
+        rate: signRate,
+        threshold: signThreshold,
+        alarmActive: this.isLowSignRate,
+        belowThreshold: signRate < signThreshold,
+      },
+      evmVotes,
+      ampdVotes,
+      ampdSignings,
+      thresholds: { ...this.thresholds },
+    };
+  }
+
+  private emitStatusIfChanged(): void {
+    const status = this.getAlertStatus();
+    const snapshot = JSON.stringify(status);
+    if (snapshot !== this.lastStatusSnapshot) {
+      this.lastStatusSnapshot = snapshot;
+      this.emit('status-update', status);
+    }
   }
   
   /**
@@ -298,29 +465,31 @@ export class AlertManager extends EventEmitter {
     Object.entries(this.metrics.evmVotes).forEach(([chain, chainData]) => {
       if (!chainData || !chainData.pollIds || chainData.pollIds.length === 0) return;
       
-      // We only look at recent consecutive missed votes
       let consecutiveMissed = 0;
-      const fiveMinutesAgo = Date.now() - (5 * 60 * 1000); // 5 minutes in milliseconds
+      let recoveredByValidVote = false;
+      const fiveMinutesAgo = Date.now() - (5 * 60 * 1000);
       
-      // Go through votes from newest to oldest
+      // Newest → oldest. Immature unsubmitted are skipped (not a recovery).
       for (let i = 0; i < chainData.pollIds.length; i++) {
         const vote = chainData.pollIds[i];
         if (vote.result === 'invalid') {
           consecutiveMissed++;
-        } else if (vote.result === 'unsubmitted' && vote.timestamp) {
+          continue;
+        }
+        if (vote.result === 'unsubmitted' && vote.timestamp) {
           const voteTime = new Date(vote.timestamp).getTime();
           if (voteTime < fiveMinutesAgo) {
             consecutiveMissed++;
-          } else {
-            // Vote still pending (less than 5 minutes), stop counting
-            break;
           }
-        } else if (vote.result === 'validated') {
+          // Immature: ignore and keep scanning older settled votes
+          continue;
+        }
+        if (vote.result === 'validated') {
+          recoveredByValidVote = consecutiveMissed === 0;
           break;
         }
       }
       
-      // If the number of consecutive missed votes exceeds the warning threshold, send a warning alert
       if (consecutiveMissed >= this.thresholds.consecutiveEvmVotesMissed) {
         if (!this.evmConsecutiveMissedByChain[chain]) {
           this.evmConsecutiveMissedByChain[chain] = consecutiveMissed;
@@ -340,19 +509,11 @@ export class AlertManager extends EventEmitter {
             'critical',
             chain
           );
+        } else {
+          this.evmConsecutiveMissedByChain[chain] = consecutiveMissed;
         }
       } else if (this.evmConsecutiveMissedByChain[chain]) {
-        // Check for valid votes in the most recent polls
-        const hasNewValidVote = chainData.pollIds.some(vote => {
-          if (vote.result === 'unsubmitted' && vote.timestamp) {
-            const voteTime = new Date(vote.timestamp).getTime();
-            if (voteTime > fiveMinutesAgo) return false;
-          }
-          // We consider all votes with 'validated' status as valid
-          return vote.result === 'validated';
-        });
-
-        if (hasNewValidVote) {
+        if (recoveredByValidVote) {
           this.evmConsecutiveMissedByChain[chain] = 0;
           console.log(`Chain ${chain}: Recovered from missed votes after receiving a valid vote`);
           this.createAlert(
@@ -362,7 +523,7 @@ export class AlertManager extends EventEmitter {
             chain
           );
         } else {
-          console.log(`Chain ${chain}: Still in alert state, waiting for a valid vote`);
+          console.log(`Chain ${chain}: Still in alert state, waiting for a validated vote (unsubmitted does not recover)`);
         }
       }
     });
@@ -378,26 +539,30 @@ export class AlertManager extends EventEmitter {
     Object.entries(this.metrics.ampdVotes).forEach(([chain, chainData]) => {
       if (!chainData || !chainData.pollIds || chainData.pollIds.length === 0) return;
       
-      // We only look at recent consecutive missed votes
       let consecutiveMissed = 0;
-      const twoMinutesAgo = Date.now() - (2 * 60 * 1000); // 1 minute in milliseconds
+      let recoveredByValidVote = false;
+      const twoMinutesAgo = Date.now() - (2 * 60 * 1000);
       
-      // Go through votes from newest to oldest
+      // Newest → oldest. Immature unsubmit are skipped (not a recovery).
       for (let i = 0; i < chainData.pollIds.length; i++) {
         const vote = chainData.pollIds[i];
         if (vote.result === 'not_found') {
           consecutiveMissed++;
-        } else if (vote.result === 'unsubmit' && vote.timestamp) {
+          continue;
+        }
+        if (vote.result === 'unsubmit' && vote.timestamp) {
           const voteTime = new Date(vote.timestamp).getTime();
           if (voteTime < twoMinutesAgo) {
             consecutiveMissed++;
           }
-        } else if (vote.result === 'succeeded_on_chain') {
+          continue;
+        }
+        if (vote.result === 'succeeded_on_chain') {
+          recoveredByValidVote = consecutiveMissed === 0;
           break;
         }
       }
       
-      // If the number of consecutive missed votes exceeds the warning threshold, send a warning alert
       if (consecutiveMissed >= this.thresholds.consecutiveAmpdVotesMissed) {
         if (!this.ampdVotesConsecutiveMissedByChain[chain]) {
           this.ampdVotesConsecutiveMissedByChain[chain] = consecutiveMissed;
@@ -417,18 +582,11 @@ export class AlertManager extends EventEmitter {
             'critical',
             chain
           );
+        } else {
+          this.ampdVotesConsecutiveMissedByChain[chain] = consecutiveMissed;
         }
       } else if (this.ampdVotesConsecutiveMissedByChain[chain]) {
-        const hasNewValidVote = chainData.pollIds.some(vote => {
-          if (vote.result === 'unsubmit' && vote.timestamp) {
-            const voteTime = new Date(vote.timestamp).getTime();
-            if (voteTime > twoMinutesAgo) return false;
-          }
-          // We consider all votes with 'succeeded_on_chain' status as valid
-          return vote.result === 'succeeded_on_chain';
-        });
-
-        if (hasNewValidVote) {
+        if (recoveredByValidVote) {
           this.ampdVotesConsecutiveMissedByChain[chain] = 0;
           console.log(`Chain ${chain}: Recovered from missed votes after receiving a valid vote`);
           this.createAlert(
@@ -438,7 +596,7 @@ export class AlertManager extends EventEmitter {
             chain
           );
         } else {
-          console.log(`Chain ${chain}: Still in alert state, waiting for a valid vote`);
+          console.log(`Chain ${chain}: Still in alert state, waiting for a succeeded_on_chain vote (unsubmit does not recover)`);
         }
       }
     });
@@ -454,11 +612,11 @@ export class AlertManager extends EventEmitter {
     Object.entries(this.metrics.ampdSignings).forEach(([chain, chainData]) => {
       if (!chainData || !chainData.signingIds || chainData.signingIds.length === 0) return;
       
-      // We only look at recent consecutive missed signings
       let consecutiveMissed = 0;
-      const twoMinutesAgo = Date.now() - (2 * 60 * 1000); // 1 minute in milliseconds
+      let recoveredByValidSigning = false;
+      const twoMinutesAgo = Date.now() - (2 * 60 * 1000);
       
-      // Go through signings from newest to oldest
+      // Newest → oldest. Immature unsubmit are skipped (not a recovery).
       for (let i = 0; i < chainData.signingIds.length; i++) {
         const signing = chainData.signingIds[i];
         if (signing.result === 'unsubmit' && signing.timestamp) {
@@ -466,12 +624,14 @@ export class AlertManager extends EventEmitter {
           if (signingTime < twoMinutesAgo) {
             consecutiveMissed++;
           }
-        } else if (signing.result === 'signed') {
+          continue;
+        }
+        if (signing.result === 'signed') {
+          recoveredByValidSigning = consecutiveMissed === 0;
           break;
         }
       }
       
-      // If the number of consecutive missed signings exceeds the warning threshold, send a warning alert
       if (consecutiveMissed >= this.thresholds.consecutiveAmpdSigningsMissed) {
         if (!this.ampdSigningsConsecutiveMissedByChain[chain]) {
           this.ampdSigningsConsecutiveMissedByChain[chain] = consecutiveMissed;
@@ -491,18 +651,11 @@ export class AlertManager extends EventEmitter {
             'critical',
             chain
           );
+        } else {
+          this.ampdSigningsConsecutiveMissedByChain[chain] = consecutiveMissed;
         }
       } else if (this.ampdSigningsConsecutiveMissedByChain[chain]) {
-        const hasNewValidSigning = chainData.signingIds.some(signing => {
-          if (signing.result === 'unsubmit' && signing.timestamp) {
-            const signingTime = new Date(signing.timestamp).getTime();
-            if (signingTime > twoMinutesAgo) return false;
-          }
-          // We consider all signatures with 'signed' status as valid
-          return signing.result === 'signed';
-        });
-
-        if (hasNewValidSigning) {
+        if (recoveredByValidSigning) {
           this.ampdSigningsConsecutiveMissedByChain[chain] = 0;
           console.log(`Chain ${chain}: Recovered from missed signings after receiving a valid signing`);
           this.createAlert(
@@ -512,7 +665,7 @@ export class AlertManager extends EventEmitter {
             chain
           );
         } else {
-          console.log(`Chain ${chain}: Still in alert state, waiting for a valid signing`);
+          console.log(`Chain ${chain}: Still in alert state, waiting for a signed result (unsubmit does not recover)`);
         }
       }
     });
@@ -530,90 +683,108 @@ export class AlertManager extends EventEmitter {
   }
   
   /**
-   * Calculate EVM vote rate for a specific chain (rounded to 1 decimal)
+   * Calculate EVM vote rate for a specific chain (rounded to 1 decimal).
+   * Uses the newest N countable votes (default 50). If fewer than N exist,
+   * missing slots are padded as successes so short histories don't false-alarm.
    */
   private calculateEvmVoteRate(chain: string): number {
     if (!this.metrics.evmVotes || !this.metrics.evmVotes[chain]) return 100;
-    
+
+    const windowSize = Math.max(1, this.rateWindow);
     const chainData = this.metrics.evmVotes[chain];
     const fiveMinutesAgo = Date.now() - (5 * 60 * 1000);
-    
+
     let validVotes = 0;
-    let totalVotes = 0;
-    
-    chainData.pollIds.forEach(vote => {
-      if (vote.timestamp && vote.result !== 'unknown') {
-        const voteTime = new Date(vote.timestamp).getTime();
-        // We only count mature votes (more than 5 minutes)
-        if (voteTime < fiveMinutesAgo) {
-          totalVotes++;
-          if (vote.result === 'validated') {
-            validVotes++;
-          }
+    let countedVotes = 0;
+
+    // pollIds are newest-first; stop once the window is full
+    for (const vote of chainData.pollIds) {
+      if (countedVotes >= windowSize) break;
+      if (!vote.pollId || vote.pollId === 'unknown' || vote.result === 'unknown') continue;
+
+      if (vote.result === 'validated' || vote.result === 'invalid') {
+        countedVotes++;
+        if (vote.result === 'validated') validVotes++;
+        continue;
+      }
+
+      // Unsubmitted: only count as missed after the 5-minute grace period
+      if (vote.result === 'unsubmitted' && vote.timestamp) {
+        const pollTime = new Date(vote.timestamp).getTime();
+        if (pollTime < fiveMinutesAgo) {
+          countedVotes++;
+          // mature unsubmitted = miss (not added to validVotes)
         }
       }
-    });
-    
-    if (totalVotes === 0) return 100;
-    return Math.round((validVotes / totalVotes) * 1000) / 10; // Round to 1 decimal
+    }
+
+    // Padding: empty slots in the window count as success
+    const paddedValid = validVotes + (windowSize - countedVotes);
+    return Math.round((paddedValid / windowSize) * 1000) / 10;
   }
   
   /**
-   * Calculate AMPD vote rate for a specific chain (rounded to 1 decimal)
+   * Calculate AMPD vote rate for a specific chain (rounded to 1 decimal).
+   * Same rolling window + padding as EVM (default 50).
    */
   private calculateAmpdVoteRate(chain: string): number {
     if (!this.metrics.ampdVotes || !this.metrics.ampdVotes[chain]) return 100;
-    
+
+    const windowSize = Math.max(1, this.rateWindow);
     const chainData = this.metrics.ampdVotes[chain];
     const twoMinutesAgo = Date.now() - (2 * 60 * 1000);
-    
+
     let validVotes = 0;
-    let totalVotes = 0;
-    
-    chainData.pollIds.forEach(vote => {
-      if (vote.timestamp && vote.result !== 'unknown') {
-        const voteTime = new Date(vote.timestamp).getTime();
-        // We only count mature votes (more than 2 minutes)
-        if (voteTime < twoMinutesAgo) {
-          totalVotes++;
-          if (vote.result === 'succeeded_on_chain') {
-            validVotes++;
-          }
-        }
+    let countedVotes = 0;
+
+    for (const vote of chainData.pollIds) {
+      if (countedVotes >= windowSize) break;
+      if (!vote.timestamp || vote.result === 'unknown') continue;
+
+      const voteTime = new Date(vote.timestamp).getTime();
+      // Only mature votes (more than 2 minutes)
+      if (voteTime >= twoMinutesAgo) continue;
+
+      countedVotes++;
+      if (vote.result === 'succeeded_on_chain') {
+        validVotes++;
       }
-    });
-    
-    if (totalVotes === 0) return 100;
-    return Math.round((validVotes / totalVotes) * 1000) / 10; // Round to 1 decimal
+    }
+
+    const paddedValid = validVotes + (windowSize - countedVotes);
+    return Math.round((paddedValid / windowSize) * 1000) / 10;
   }
   
   /**
-   * Calculate AMPD signing rate for a specific chain (rounded to 1 decimal)
+   * Calculate AMPD signing rate for a specific chain (rounded to 1 decimal).
+   * Same rolling window + padding as EVM (default 50).
    */
   private calculateAmpdSigningRate(chain: string): number {
     if (!this.metrics.ampdSignings || !this.metrics.ampdSignings[chain]) return 100;
-    
+
+    const windowSize = Math.max(1, this.rateWindow);
     const chainData = this.metrics.ampdSignings[chain];
     const twoMinutesAgo = Date.now() - (2 * 60 * 1000);
-    
+
     let validSignings = 0;
-    let totalSignings = 0;
-    
-    chainData.signingIds.forEach(signing => {
-      if (signing.timestamp && signing.result !== 'unknown') {
-        const signingTime = new Date(signing.timestamp).getTime();
-        // We only count mature signatures (more than 2 minutes)
-        if (signingTime < twoMinutesAgo) {
-          totalSignings++;
-          if (signing.result === 'signed') {
-            validSignings++;
-          }
-        }
+    let countedSignings = 0;
+
+    for (const signing of chainData.signingIds) {
+      if (countedSignings >= windowSize) break;
+      if (!signing.timestamp || signing.result === 'unknown') continue;
+
+      const signingTime = new Date(signing.timestamp).getTime();
+      // Only mature signatures (more than 2 minutes)
+      if (signingTime >= twoMinutesAgo) continue;
+
+      countedSignings++;
+      if (signing.result === 'signed') {
+        validSignings++;
       }
-    });
-    
-    if (totalSignings === 0) return 100;
-    return Math.round((validSignings / totalSignings) * 1000) / 10; // Round to 1 decimal
+    }
+
+    const paddedValid = validSignings + (windowSize - countedSignings);
+    return Math.round((paddedValid / windowSize) * 1000) / 10;
   }
   
   /**
@@ -632,7 +803,6 @@ export class AlertManager extends EventEmitter {
         
         if (rate < this.thresholds.evmVoteRateThreshold) {
           if (!this.evmVoteRateByChain[chain].isLow) {
-            // First threshold exceedance
             this.evmVoteRateByChain[chain].isLow = true;
             this.evmVoteRateByChain[chain].lastRate = rate;
             this.createAlert(
@@ -642,7 +812,6 @@ export class AlertManager extends EventEmitter {
               chain
             );
           } else if (rate < this.evmVoteRateByChain[chain].lastRate - 0.5) {
-            // The rate has decreased by at least 0.5%
             this.evmVoteRateByChain[chain].lastRate = rate;
             this.createAlert(
               AlertType.EVM_VOTE_RATE_LOW,
@@ -652,7 +821,6 @@ export class AlertManager extends EventEmitter {
             );
           }
         } else if (this.evmVoteRateByChain[chain].isLow) {
-          // We are back above the threshold
           this.evmVoteRateByChain[chain].isLow = false;
           this.createAlert(
             AlertType.EVM_VOTE_RATE_LOW,
@@ -851,6 +1019,66 @@ export class AlertManager extends EventEmitter {
     }
   }
   
+  /** Human-readable list of alarm conditions still open (in-memory state). */
+  private getActiveAlarmLabels(): string[] {
+    const active: string[] = [];
+
+    if (!this.metrics.connected) {
+      active.push('Node disconnected');
+    }
+    if (this.isNoNewBlockAlerted) {
+      active.push('No new block');
+    }
+    if (this.isMissingBlocks) {
+      active.push('Consecutive blocks missed');
+    }
+    if (this.isLowSignRate) {
+      active.push(`Low sign rate (${this.calculateSignRate().toFixed(1)}%)`);
+    }
+
+    for (const [chain, state] of Object.entries(this.evmVoteRateByChain)) {
+      if (state.isLow) {
+        active.push(`EVM vote rate low on ${chain} (${state.lastRate.toFixed(1)}%)`);
+      }
+    }
+    for (const [chain, state] of Object.entries(this.ampdVoteRateByChain)) {
+      if (state.isLow) {
+        active.push(`AMPD vote rate low on ${chain} (${state.lastRate.toFixed(1)}%)`);
+      }
+    }
+    for (const [chain, state] of Object.entries(this.ampdSigningRateByChain)) {
+      if (state.isLow) {
+        active.push(`AMPD signing rate low on ${chain} (${state.lastRate.toFixed(1)}%)`);
+      }
+    }
+
+    for (const [chain, count] of Object.entries(this.evmConsecutiveMissedByChain)) {
+      if (count > 0) {
+        active.push(`EVM consecutive missed votes on ${chain} (${count})`);
+      }
+    }
+    for (const [chain, count] of Object.entries(this.ampdVotesConsecutiveMissedByChain)) {
+      if (count > 0) {
+        active.push(`AMPD consecutive missed votes on ${chain} (${count})`);
+      }
+    }
+    for (const [chain, count] of Object.entries(this.ampdSigningsConsecutiveMissedByChain)) {
+      if (count > 0) {
+        active.push(`AMPD consecutive missed signings on ${chain} (${count})`);
+      }
+    }
+
+    return active;
+  }
+
+  private formatActiveAlarmsSection(): string {
+    const active = this.getActiveAlarmLabels();
+    if (active.length === 0) {
+      return '\n\nActive alarms: none — all clear';
+    }
+    return `\n\nStill active (${active.length}):\n${active.map(label => `- ${label}`).join('\n')}`;
+  }
+
   /**
    * Format alert message for notifications
    */
@@ -875,7 +1103,8 @@ export class AlertManager extends EventEmitter {
         const totalSigned = metrics.totalSigned || 0;
         const totalMissed = metrics.totalMissed || 0;
         message += `- Signed: ${totalSigned}/${totalSigned + totalMissed} (${this.calculateSignRate().toFixed(2)}%)\n`;
-        message += `- Consecutive missed: ${metrics.consecutiveMissed || 0}\n`;
+        message += `- Consecutive missed (current): ${metrics.currentConsecutiveMissed ?? metrics.consecutiveMissed ?? 0}\n`;
+        message += `- Max consecutive missed (window): ${metrics.maxConsecutiveMissed ?? 0}\n`;
         break;
         
       case AlertType.NODE_DISCONNECTED:
@@ -1062,7 +1291,11 @@ export class AlertManager extends EventEmitter {
         }
         break;
     }
-    
+
+    if (alert.severity === 'info' && /recovery/i.test(alert.message)) {
+      message += this.formatActiveAlarmsSection();
+    }
+
     return message;
   }
   

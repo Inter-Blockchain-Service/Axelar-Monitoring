@@ -1,0 +1,37 @@
+{
+  "_meta": {
+    "description": "REST /cosmos/tx/v1beta1/txs/{hash} — RefundMsgRequest wrapping VoteEvents (modern EVM vote path)",
+    "target": "EvmVoteManager.processVoteMessage",
+    "expectedOutcome": "poll 1847291 on ethereum → validated (review validation rules in Phase 1)"
+  },
+  "tx": {
+    "body": {
+      "messages": [
+        {
+          "@type": "/axelar.reward.v1beta1.RefundMsgRequest",
+          "inner_message": {
+            "poll_id": "1847291",
+            "vote": {
+              "@type": "/axelar.evm.v1beta1.VoteEvents",
+              "chain": "ethereum",
+              "events": [
+                {
+                  "chain": "ethereum",
+                  "tx_id": "0xabc123def456",
+                  "index": 0,
+                  "status": "STATUS_CONFIRMED",
+                  "contract_call": {
+                    "sender": "0x0000000000000000000000000000000000000001",
+                    "destination_chain": "axelar",
+                    "contract_address": "0x0000000000000000000000000000000000000002",
+                    "payload_hash": "0x00"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}
